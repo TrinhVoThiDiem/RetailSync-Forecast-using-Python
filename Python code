@@ -1,0 +1,163 @@
+import requests
+from io import StringIO
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+import logging
+from pathlib import Path
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# Constants
+DATA_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=MRTSSM4482USN'
+START_DATE = '1992-01-01'
+SUBSET_START = '2014-01-01'
+SUBSET_END = '2024-09-01'
+FORECAST_HORIZON = 24
+SEASONAL_PERIOD = 12
+SARIMA_ORDER = (1, 1, 1)
+SARIMA_SEASONAL_ORDER = (1, 1, 1, 12)
+OUTPUT_DIR = Path('figures')
+PLOT_SIZE = (12, 6)
+DPI = 300
+
+def fetch_data(url: str) -> pd.Series:
+    """Fetch time series data from FRED or generate synthetic data if fetch fails."""
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        data = pd.read_csv(StringIO(response.text), parse_dates=['DATE'], index_col='DATE')
+        series = data['MRTSSM4482USN']
+        logger.info("Data fetched successfully from FRED.")
+        return series
+    except requests.RequestException as e:
+        logger.error(f"Failed to fetch data: {e}. Generating synthetic data.")
+        dates = pd.date_range(start=START_DATE, end=SUBSET_END, freq='M')
+        series = pd.Series(np.random.normal(2000, 500, len(dates)) + np.arange(len(dates)) * 5, index=dates)
+        return series
+
+def preprocess_data(series: pd.Series, start: str, end: str) -> pd.Series:
+    """Preprocess data by subsetting and handling outliers."""
+    subset = series[start:end].copy()
+    mean, std = subset.mean(), subset.std()
+    outliers = subset < mean - 2 * std
+    subset[outliers] = np.nan
+    subset = subset.interpolate()
+    logger.info(f"Preprocessed data from {start} to {end}, handled {outliers.sum()} outliers.")
+    return subset
+
+def plot_time_series(series: pd.Series, title: str, xlabel: str, ylabel: str, filename: str) -> None:
+    """Plot and save a time series graph."""
+    plt.figure(figsize=PLOT_SIZE)
+    series.plot()
+    plt.title(title)
+    plt.xlabel(xlabel)
+    plt.ylabel(ylabel)
+    plt.grid(True)
+    plt.tight_layout()
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    plt.savefig(OUTPUT_DIR / filename, dpi=DPI)
+    plt.close()
+    logger.info(f"Saved plot: {filename}")
+
+def plot_forecast(historical: pd.Series, forecast: pd.Series, conf_int: pd.DataFrame = None, 
+                 title: str = "", filename: str = "") -> None:
+    """Plot historical data with forecast and optional confidence intervals."""
+    plt.figure(figsize=PLOT_SIZE)
+    historical.plot(label='Historical Data')
+    forecast.plot(label='Forecast')
+    if conf_int is not None:
+        plt.fill_between(conf_int.index, conf_int.iloc[:, 0], conf_int.iloc[:, 1], 
+                        color='gray', alpha=0.3, label='95% Confidence Interval')
+    plt.title(title)
+    plt.xlabel('Time')
+    plt.ylabel('Sales Values')
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    plt.savefig(OUTPUT_DIR / filename, dpi=DPI)
+    plt.close()
+    logger.info(f"Saved plot: {filename}")
+
+def main():
+    """Main function to execute time series analysis and generate plots."""
+    # Fetch and preprocess data
+    series = fetch_data(DATA_URL)
+    
+    # Figure 1: Full Time Series Plot
+    plot_time_series(series, 
+                     title='Figure 1: Time Series Plot for MRTSSM4482USN Dataset',
+                     xlabel='Time', 
+                     ylabel='Sales Values', 
+                     filename='figure1_time_series.png')
+    
+    # Subset and preprocess
+    subset = preprocess_data(series, SUBSET_START, SUBSET_END)
+    
+    # Figure 2: Subset Time Series Plot (2014-2024)
+    plot_time_series(subset, 
+                     title='Figure 2: Line Graph for MRTSSM4482USN Dataset (Jan 2014 - Sep 2024)',
+                     xlabel='Time', 
+                     ylabel='Sales Values', 
+                     filename='figure2_subset_time_series.png')
+    
+    # Figure 3: Exponential Smoothing Forecast
+    try:
+        es_model = ExponentialSmoothing(subset, trend='add', seasonal='add', seasonal_periods=SEASONAL_PERIOD)
+        es_fit = es_model.fit()
+        es_forecast = es_fit.forecast(FORECAST_HORIZON)
+        plot_forecast(subset, es_forecast, 
+                      title='Figure 3: Forecast using Exponential Smoothing',
+                      filename='figure3_es_forecast.png')
+        logger.info("Exponential Smoothing forecast completed.")
+    except Exception as e:
+        logger.error(f"Error in Exponential Smoothing: {e}")
+    
+    # Figure 4: Differenced Plot
+    differenced = subset.diff().dropna()
+    plot_time_series(differenced, 
+                     title='Figure 4: Differenced Plot',
+                     xlabel='Time', 
+                     ylabel='Differenced Values', 
+                     filename='figure4_differenced.png')
+    
+    # Figure 5 & 6: SARIMA Residual Plots
+    try:
+        sarima_model = SARIMAX(subset, order=SARIMA_ORDER, seasonal_order=SARIMA_SEASONAL_ORDER)
+        sarima_fit = sarima_model.fit(disp=False)
+        residuals = sarima_fit.resid
+        
+        # Figure 5: Percentage Residual Plot
+        percentage_residuals = (residuals / subset) * 100
+        plot_time_series(percentage_residuals, 
+                         title='Figure 5: Percentage Residual Plot',
+                         xlabel='Time', 
+                         ylabel='Percentage Residuals', 
+                         filename='figure5_percentage_residuals.png')
+        
+        # Figure 6: Standardized Residual Plot
+        standardized_residuals = (residuals - residuals.mean()) / residuals.std()
+        plot_time_series(standardized_residuals, 
+                         title='Figure 6: Standardized Residual Plot',
+                         xlabel='Time', 
+                         ylabel='Standardized Residuals', 
+                         filename='figure6_standardized_residuals.png')
+        
+        # Figure 7: SARIMA Out-of-Sample Forecast
+        sarima_forecast = sarima_fit.get_forecast(steps=FORECAST_HORIZON)
+        forecast_mean = sarima_forecast.predicted_mean
+        conf_int = sarima_forecast.conf_int(alpha=0.05)
+        plot_forecast(subset, forecast_mean, conf_int,
+                      title='Figure 7: Out-of-Sample Forecast',
+                      filename='figure7_sarima_forecast.png')
+        logger.info("SARIMA forecast and residual plots completed.")
+    except Exception as e:
+        logger.error(f"Error in SARIMA modeling: {e}")
+
+if __name__ == "__main__":
+    main()
